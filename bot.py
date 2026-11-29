@@ -8,7 +8,7 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 GUILD_ID = int(os.getenv("GUILD_ID", "0"))
 
 if not TOKEN or not GUILD_ID:
-    raise RuntimeError("DISCORD_TOKEN oder GUILD_ID fehlt!")
+    raise RuntimeError("DISCORD_TOKEN oder Server-ID fehlt!")
 
 GUILD = discord.Object(id=GUILD_ID)
 
@@ -19,6 +19,7 @@ bot = discord.Client(intents=intents)
 tree = app_commands.CommandTree(bot)
 
 db = sqlite3.connect("ok_counter.db")
+
 db.execute("""
 CREATE TABLE IF NOT EXISTS scores (
     user_id TEXT PRIMARY KEY,
@@ -26,12 +27,21 @@ CREATE TABLE IF NOT EXISTS scores (
     count INTEGER DEFAULT 0
 )
 """)
+
 db.execute("""
 CREATE TABLE IF NOT EXISTS settings (
     name TEXT PRIMARY KEY,
     value TEXT
 )
 """)
+
+db.execute("""
+CREATE TABLE IF NOT EXISTS spam_protection (
+    name TEXT PRIMARY KEY,
+    user_id TEXT
+)
+""")
+
 db.commit()
 
 
@@ -39,7 +49,26 @@ def get_channel():
     row = db.execute(
         "SELECT value FROM settings WHERE name='channel'"
     ).fetchone()
+
     return int(row[0]) if row else None
+
+
+def get_last_user():
+    row = db.execute(
+        "SELECT user_id FROM spam_protection WHERE name='last_ok'"
+    ).fetchone()
+
+    return row[0] if row else None
+
+
+def set_last_user(user_id):
+    db.execute("""
+        INSERT INTO spam_protection (name, user_id)
+        VALUES ('last_ok', ?)
+        ON CONFLICT(name)
+        DO UPDATE SET user_id=excluded.user_id
+    """, (user_id,))
+    db.commit()
 
 
 @bot.event
@@ -50,6 +79,7 @@ async def on_ready():
 
 @bot.event
 async def on_message(message):
+
     if message.author.bot:
         return
 
@@ -58,13 +88,21 @@ async def on_message(message):
 
     channel_id = get_channel()
 
-    if channel_id is None or message.channel.id != channel_id:
+    if channel_id is None:
+        return
+
+    if message.channel.id != channel_id:
         return
 
     if message.content.strip().casefold() != "ok":
         return
 
     uid = str(message.author.id)
+
+    # Spam-Schutz: Derselbe Nutzer darf nicht zweimal hintereinander OK schreiben
+    if get_last_user() == uid:
+        return
+
     username = message.author.display_name
 
     db.execute("""
@@ -75,21 +113,13 @@ async def on_message(message):
             username=excluded.username,
             count=count+1
     """, (uid, username))
-    db.commit()
 
-    count = db.execute(
-        "SELECT count FROM scores WHERE user_id=?",
-        (uid,)
-    ).fetchone()[0]
+    set_last_user(uid)
 
     try:
         await message.add_reaction("👌")
-        await message.reply(
-            f"👌 **{username}** hat jetzt **{count:,} OKs**!",
-            mention_author=False
-        )
     except discord.Forbidden:
-        print("Fehlende Rechte für Reaktionen oder Nachrichten.")
+        print("Fehlende Rechte für Reaktionen.")
 
 
 @tree.command(
@@ -103,11 +133,6 @@ async def setchannel(
     interaction: discord.Interaction,
     channel: discord.TextChannel
 ):
-    if interaction.guild_id != GUILD_ID:
-        return await interaction.response.send_message(
-            "Dieser Bot gehört zu einem anderen Server.",
-            ephemeral=True
-        )
 
     db.execute("""
         INSERT INTO settings (name, value)
@@ -115,6 +140,7 @@ async def setchannel(
         ON CONFLICT(name)
         DO UPDATE SET value=excluded.value
     """, (str(channel.id),))
+
     db.commit()
 
     await interaction.response.send_message(
@@ -125,6 +151,7 @@ async def setchannel(
 
 @setchannel.error
 async def setchannel_error(interaction, error):
+
     if isinstance(error, app_commands.MissingPermissions):
         await interaction.response.send_message(
             "❌ Nur Administratoren dürfen das!",
@@ -174,7 +201,6 @@ async def oktop(interaction: discord.Interaction):
 
     embed = discord.Embed(
         title="🏆 OK LEADERBOARD",
-        description="",
         color=discord.Color.green()
     )
 
@@ -183,9 +209,7 @@ async def oktop(interaction: discord.Interaction):
 
     for i, (uid, username, count) in enumerate(rows):
         medal = medals[i] if i < 3 else f"#{i+1}"
-        lines.append(
-            f"{medal} **{username}** — {count:,} OKs"
-        )
+        lines.append(f"{medal} **{username}** — {count:,} OKs")
 
     embed.description = "\n".join(lines) or "Noch keine OKs!"
 
