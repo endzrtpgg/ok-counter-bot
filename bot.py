@@ -99,12 +99,25 @@ async def on_message(message):
 
     uid = str(message.author.id)
 
-    # Spam-Schutz: Derselbe Nutzer darf nicht zweimal hintereinander OK schreiben
+    # Spam-Schutz
     if get_last_user() == uid:
+        try:
+            await message.add_reaction("❌")
+        except discord.Forbidden:
+            print("Fehlende Rechte für Reaktionen.")
+
+        try:
+            await message.author.send(
+                "❌ Du musst auf ein anderes OK warten!"
+            )
+        except discord.Forbidden:
+            print("DM konnte nicht gesendet werden.")
+
         return
 
     username = message.author.display_name
 
+    # OK zählen
     db.execute("""
         INSERT INTO scores (user_id, username, count)
         VALUES (?, ?, 1)
@@ -114,8 +127,12 @@ async def on_message(message):
             count=count+1
     """, (uid, username))
 
+    db.commit()
+
+    # Letzten OK-Nutzer speichern
     set_last_user(uid)
 
+    # Reaktion setzen
     try:
         await message.add_reaction("👌")
     except discord.Forbidden:
@@ -209,7 +226,9 @@ async def oktop(interaction: discord.Interaction):
 
     for i, (uid, username, count) in enumerate(rows):
         medal = medals[i] if i < 3 else f"#{i+1}"
-        lines.append(f"{medal} **{username}** — {count:,} OKs")
+        lines.append(
+            f"{medal} **{username}** — {count:,} OKs"
+        )
 
     embed.description = "\n".join(lines) or "Noch keine OKs!"
 
