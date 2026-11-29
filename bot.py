@@ -22,11 +22,24 @@ db = sqlite3.connect("ok_counter.db")
 db.execute("""
 CREATE TABLE IF NOT EXISTS scores (
     user_id TEXT PRIMARY KEY,
-    username TEXT,
+    username TEXT NOT NULL,
     count INTEGER DEFAULT 0
 )
 """)
+db.execute("""
+CREATE TABLE IF NOT EXISTS settings (
+    name TEXT PRIMARY KEY,
+    value TEXT
+)
+""")
 db.commit()
+
+
+def get_channel():
+    row = db.execute(
+        "SELECT value FROM settings WHERE name='channel'"
+    ).fetchone()
+    return int(row[0]) if row else None
 
 
 @bot.event
@@ -40,49 +53,103 @@ async def on_message(message):
     if message.author.bot:
         return
 
-    if message.guild is None or message.guild.id != GUILD_ID:
+    if not message.guild or message.guild.id != GUILD_ID:
+        return
+
+    channel_id = get_channel()
+
+    if channel_id is None or message.channel.id != channel_id:
         return
 
     if message.content.strip().casefold() != "ok":
         return
 
-    user_id = str(message.author.id)
+    uid = str(message.author.id)
     username = message.author.display_name
 
     db.execute("""
-    INSERT INTO scores (user_id, username, count)
-    VALUES (?, ?, 1)
-    ON CONFLICT(user_id)
-    DO UPDATE SET
-        username = excluded.username,
-        count = count + 1
-    """, (user_id, username))
+        INSERT INTO scores (user_id, username, count)
+        VALUES (?, ?, 1)
+        ON CONFLICT(user_id)
+        DO UPDATE SET
+            username=excluded.username,
+            count=count+1
+    """, (uid, username))
     db.commit()
 
     count = db.execute(
-        "SELECT count FROM scores WHERE user_id = ?",
-        (user_id,)
+        "SELECT count FROM scores WHERE user_id=?",
+        (uid,)
     ).fetchone()[0]
 
     try:
         await message.add_reaction("👌")
         await message.reply(
-            f"👌 **{username}** hat jetzt **{count} OKs**!",
+            f"👌 **{username}** hat jetzt **{count:,} OKs**!",
             mention_author=False
         )
     except discord.Forbidden:
-        print("Mir fehlen Nachrichten- oder Reaktionsrechte.")
+        print("Fehlende Rechte für Reaktionen oder Nachrichten.")
+
+
+@tree.command(
+    name="setchannel",
+    description="Legt den OK-Zähl-Channel fest",
+    guild=GUILD
+)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(channel="Channel für den OK Counter")
+async def setchannel(
+    interaction: discord.Interaction,
+    channel: discord.TextChannel
+):
+    if interaction.guild_id != GUILD_ID:
+        return await interaction.response.send_message(
+            "Dieser Bot gehört zu einem anderen Server.",
+            ephemeral=True
+        )
+
+    db.execute("""
+        INSERT INTO settings (name, value)
+        VALUES ('channel', ?)
+        ON CONFLICT(name)
+        DO UPDATE SET value=excluded.value
+    """, (str(channel.id),))
+    db.commit()
+
+    await interaction.response.send_message(
+        f"✅ OK Counter ist jetzt in {channel.mention} aktiv!",
+        ephemeral=True
+    )
+
+
+@setchannel.error
+async def setchannel_error(interaction, error):
+    if isinstance(error, app_commands.MissingPermissions):
+        await interaction.response.send_message(
+            "❌ Nur Administratoren dürfen das!",
+            ephemeral=True
+        )
 
 
 @tree.command(
     name="oktop",
-    description="Zeigt das OK-Leaderboard"
+    description="Zeigt das OK Leaderboard",
+    guild=GUILD
 )
 async def oktop(interaction: discord.Interaction):
 
-    if interaction.guild_id != GUILD_ID:
+    channel_id = get_channel()
+
+    if channel_id is None:
         return await interaction.response.send_message(
-            "Dieser Bot ist nur für seinen Server!",
+            "❌ Ein Admin muss zuerst /setchannel verwenden.",
+            ephemeral=True
+        )
+
+    if interaction.channel_id != channel_id:
+        return await interaction.response.send_message(
+            "❌ Dieser Befehl funktioniert nur im OK-Channel!",
             ephemeral=True
         )
 
@@ -94,7 +161,7 @@ async def oktop(interaction: discord.Interaction):
     """).fetchall()
 
     own = db.execute(
-        "SELECT count FROM scores WHERE user_id = ?",
+        "SELECT count FROM scores WHERE user_id=?",
         (str(interaction.user.id),)
     ).fetchone()
 
@@ -107,26 +174,27 @@ async def oktop(interaction: discord.Interaction):
 
     embed = discord.Embed(
         title="🏆 OK LEADERBOARD",
+        description="",
         color=discord.Color.green()
     )
 
     medals = ["🥇", "🥈", "🥉"]
+    lines = []
 
-    if rows:
-        lines = []
-        for i, (user_id, username, count) in enumerate(rows):
-            medal = medals[i] if i < 3 else f"**#{i+1}**"
-            lines.append(
-                f"{medal} **{username}** — {count:,} OKs"
-            )
+    for i, (uid, username, count) in enumerate(rows):
+        medal = medals[i] if i < 3 else f"#{i+1}"
+        lines.append(
+            f"{medal} **{username}** — {count:,} OKs"
+        )
 
-        embed.description = "\n".join(lines)
-    else:
-        embed.description = "Noch keine OKs gezählt!"
+    embed.description = "\n".join(lines) or "Noch keine OKs!"
 
     embed.add_field(
         name="👤 Dein persönlicher Rang",
-        value=f"**#{rank}** — {own_count:,} OKs",
+        value=(
+            f"**#{rank}** — {own_count:,} OKs"
+            if own else "Du hast noch keine OKs gesammelt!"
+        ),
         inline=False
     )
 
