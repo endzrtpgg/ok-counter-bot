@@ -4,10 +4,6 @@ import sqlite3
 import discord
 from discord import app_commands
 
-# =========================
-# EINSTELLUNGEN
-# =========================
-
 TOKEN = os.getenv("DISCORD_TOKEN")
 GUILD_ID = int(os.getenv("GUILD_ID", "0"))
 
@@ -21,10 +17,6 @@ intents.message_content = True
 
 bot = discord.Client(intents=intents)
 tree = app_commands.CommandTree(bot)
-
-# =========================
-# DATENBANK
-# =========================
 
 db = sqlite3.connect("ok_counter.db")
 
@@ -76,23 +68,14 @@ def set_last_user(user_id):
         ON CONFLICT(name)
         DO UPDATE SET user_id=excluded.user_id
     """, (user_id,))
-
     db.commit()
 
-
-# =========================
-# BOT START
-# =========================
 
 @bot.event
 async def on_ready():
     await tree.sync(guild=GUILD)
     print(f"OK Counter online: {bot.user}")
 
-
-# =========================
-# OK COUNTER + SPAM SCHUTZ
-# =========================
 
 @bot.event
 async def on_message(message):
@@ -116,20 +99,19 @@ async def on_message(message):
 
     uid = str(message.author.id)
 
-    # Derselbe Nutzer darf nicht zweimal hintereinander OK schreiben
+    # Spam-Schutz
     if get_last_user() == uid:
-
         try:
             await message.add_reaction("❌")
-        except discord.HTTPException:
-            print("❌ Reaktion fehlgeschlagen.")
+        except discord.Forbidden:
+            print("Fehlende Rechte für Reaktionen.")
 
         try:
             await message.author.send(
                 "❌ Du musst auf ein anderes OK warten!"
             )
         except discord.Forbidden:
-            print("Private DM nicht möglich.")
+            print("DM konnte nicht gesendet werden.")
 
         return
 
@@ -150,16 +132,12 @@ async def on_message(message):
     # Letzten OK-Nutzer speichern
     set_last_user(uid)
 
-    # Gültiges OK bekommt 👌
+    # Reaktion setzen
     try:
         await message.add_reaction("👌")
-    except discord.HTTPException:
-        print("👌 Reaktion fehlgeschlagen.")
+    except discord.Forbidden:
+        print("Fehlende Rechte für Reaktionen.")
 
-
-# =========================
-# SETCHANNEL
-# =========================
 
 @tree.command(
     name="setchannel",
@@ -183,7 +161,7 @@ async def setchannel(
     db.commit()
 
     await interaction.response.send_message(
-        f"💜 OK Counter ist jetzt in {channel.mention} aktiv!",
+        f"✅ OK Counter ist jetzt in {channel.mention} aktiv!",
         ephemeral=True
     )
 
@@ -197,10 +175,6 @@ async def setchannel_error(interaction, error):
             ephemeral=True
         )
 
-
-# =========================
-# OK LEADERBOARD
-# =========================
 
 @tree.command(
     name="oktop",
@@ -223,7 +197,6 @@ async def oktop(interaction: discord.Interaction):
             ephemeral=True
         )
 
-    # Top 10 laden
     rows = db.execute("""
         SELECT user_id, username, count
         FROM scores
@@ -231,94 +204,44 @@ async def oktop(interaction: discord.Interaction):
         LIMIT 10
     """).fetchall()
 
-    # Eigene Punktzahl laden
     own = db.execute(
         "SELECT count FROM scores WHERE user_id=?",
         (str(interaction.user.id),)
     ).fetchone()
 
-    # Embed erstellen
+    own_count = own[0] if own else 0
+
+    rank = db.execute(
+        "SELECT COUNT(*) FROM scores WHERE count > ?",
+        (own_count,)
+    ).fetchone()[0] + 1
+
     embed = discord.Embed(
-        title="👌  OK LEADERBOARD",
-        description="**Top 10 der OK-Community**",
-        color=discord.Color.from_rgb(145, 70, 255)
+        title="🏆 OK LEADERBOARD",
+        color=discord.Color.green()
     )
 
-    if rows:
+    medals = ["🥇", "🥈", "🥉"]
+    lines = []
 
-        highest_count = max(row[2] for row in rows)
-        lines = []
-
-        medals = ["🥇", "🥈", "🥉"]
-
-        for i, (uid, username, count) in enumerate(rows):
-
-            if i < 3:
-                rank = medals[i]
-            else:
-                rank = f"`#{i+1}`"
-
-            # Fortschrittsbalken
-            if highest_count > 0:
-                filled = round((count / highest_count) * 10)
-            else:
-                filled = 0
-
-            bar = "🟪" * filled + "⬛" * (10 - filled)
-
-            safe_name = discord.utils.escape_markdown(username)
-
-            lines.append(
-                f"{rank} **{safe_name}**\n"
-                f"{bar}  **{count:,} OKs**"
-            )
-
-        embed.add_field(
-            name="🏆 RANGLISTE",
-            value="\n\n".join(lines),
-            inline=False
+    for i, (uid, username, count) in enumerate(rows):
+        medal = medals[i] if i < 3 else f"#{i+1}"
+        lines.append(
+            f"{medal} **{username}** — {count:,} OKs"
         )
 
-    else:
-        embed.add_field(
-            name="🏆 RANGLISTE",
-            value="Noch keine OKs gesammelt!",
-            inline=False
-        )
-
-    # Persönlicher Rang
-    if own:
-
-        own_count = own[0]
-
-        rank = db.execute("""
-            SELECT COUNT(*)
-            FROM scores
-            WHERE count > ?
-        """, (own_count,)).fetchone()[0] + 1
-
-        personal_text = (
-            f"**#{rank}**  •  **{own_count:,} OKs**"
-        )
-
-    else:
-        personal_text = "Du hast noch keine OKs gesammelt!"
+    embed.description = "\n".join(lines) or "Noch keine OKs!"
 
     embed.add_field(
-        name="💜 DEIN PERSÖNLICHER RANG",
-        value=personal_text,
+        name="👤 Dein persönlicher Rang",
+        value=(
+            f"**#{rank}** — {own_count:,} OKs"
+            if own else "Du hast noch keine OKs gesammelt!"
+        ),
         inline=False
-    )
-
-    embed.set_footer(
-        text="OK Counter • Purple Edition"
     )
 
     await interaction.response.send_message(embed=embed)
 
-
-# =========================
-# BOT STARTEN
-# =========================
 
 bot.run(TOKEN)
